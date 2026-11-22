@@ -1,0 +1,9 @@
+{
+  "name": "devin-subagent",
+  "version": "0.1.0",
+  "description": "Devin as a native Claude Code subagent: an MCP server (ACP backend, existing Devin CLI login) and a thin `devin` agent.",
+  "author": { "name": "MrMerkus" },
+  "repository": "https://github.com/MrMerkus/devin-subagent",
+  "license": "MIT",
+  "keywords": ["devin", "mcp", "subagent", "acp"]
+}

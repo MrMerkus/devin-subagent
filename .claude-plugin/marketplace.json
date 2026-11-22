@@ -1,0 +1,11 @@
+{
+  "name": "devin-subagent",
+  "owner": { "name": "MrMerkus" },
+  "plugins": [
+    {
+      "name": "devin-subagent",
+      "source": "./plugin",
+      "description": "Devin as a native Claude Code subagent (MCP server + thin `devin` agent)."
+    }
+  ]
+}

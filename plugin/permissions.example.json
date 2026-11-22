@@ -1,0 +1,8 @@
+{
+  "permissions": {
+    "allow": [
+      "mcp__plugin_devin-subagent_devin",
+      "mcp__devin"
+    ]
+  }
+}

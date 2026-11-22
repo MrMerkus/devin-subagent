@@ -1,0 +1,45 @@
+{
+  "name": "devin-subagent",
+  "version": "0.1.0",
+  "description": "MCP server that makes Devin a native subagent for Claude Code and Codex (ACP backend, uses the existing Devin CLI login).",
+  "type": "module",
+  "bin": {
+    "devin-subagent": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "plugin",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc -p .",
+    "prepare": "npm run build",
+    "test": "node --test --test-concurrency=1 test/*.test.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "devin",
+    "acp",
+    "claude-code",
+    "codex",
+    "subagent"
+  ],
+  "author": "MrMerkus",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MrMerkus/devin-subagent.git"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.2",
+    "typescript": "^5.9.3"
+  }
+}
