@@ -16,7 +16,9 @@ An MCP server that makes [Devin](https://devin.ai) a native subagent for **Claud
 
 ## Install
 
-### Claude Code plugin (MCP server + `devin` agent)
+There are two install paths: the Claude Code plugin (nothing to build), or a manual MCP setup for Claude Code or Codex from a local build.
+
+### 1. Claude Code plugin via the marketplace (zero steps)
 
 ```text
 /plugin marketplace add MrMerkus/devin-subagent
@@ -25,20 +27,33 @@ An MCP server that makes [Devin](https://devin.ai) a native subagent for **Claud
 
 Or, from a local checkout: `claude --plugin-dir ./plugin`.
 
-The plugin contains:
+The plugin ships the compiled server as a single file, so nothing is built or downloaded at install time and no `node_modules` are needed. The plugin contains:
 
-- `plugin/.mcp.json`: the MCP server (`npx -y github:MrMerkus/devin-subagent`).
+- `plugin/.mcp.json`: the MCP server, started as `node ${CLAUDE_PLUGIN_ROOT}/server/index.js`. The marketplace entry's `source` is `./plugin`, so `${CLAUDE_PLUGIN_ROOT}` is the installed copy of the `plugin/` directory.
+- `plugin/server/index.js`: the bundled MCP server (built from `src/` with `npm run bundle`).
 - `plugin/agents/devin.md`: a thin `devin` agent whose only tools are this MCP server's tools. Use it as `subagent_type: "devin"`.
 
 The agent's model is `haiku` by default. To change it, edit `model:` in `agents/devin.md` (for example `sonnet`, or `inherit` to use the lead's model), or copy the file to `.claude/agents/devin.md` in your project and edit it there.
 
 The agent does not summarize: the MCP writes the result to `sonuc.md` and the agent returns that path plus Devin's last message verbatim. If Devin asks a question (`question`) or ends its turn without a marker (`idle`), the agent ends its report with `SORU:` and stops (it adds no extra `SORU:` line when Devin's message already starts with one). When you name a model, the agent always passes it to `devin_run`; "same model" means the model named earlier. Wake it with `SendMessage`; it forwards your answer with `devin_message` and waits again.
 
-### MCP server only (`claude mcp add`)
+### 2. Manual MCP setup (Claude Code or Codex)
+
+Build a local checkout:
 
 ```sh
-claude mcp add --scope user devin -- npx -y github:MrMerkus/devin-subagent
+git clone https://github.com/MrMerkus/devin-subagent.git
+cd devin-subagent
+npm ci && npm run build
 ```
+
+Claude Code (use the absolute path of your checkout):
+
+```sh
+claude mcp add --scope user devin -- node /abs/path/devin-subagent/dist/index.js
+```
+
+Codex: see [Codex](#codex) below.
 
 ### Permissions
 
@@ -58,16 +73,22 @@ Allow the MCP tools without prompting, in `.claude/settings.json` (or `~/.claude
 
 ### Codex
 
-`~/.codex/config.toml`:
+After the build above, add to `~/.codex/config.toml` (use the absolute path of your checkout):
 
 ```toml
 [mcp_servers.devin]
-command = "npx"
-args = ["-y", "github:MrMerkus/devin-subagent"]
+command = "node"
+args = ["/abs/path/devin-subagent/dist/index.js"]
 startup_timeout_sec = 60
 # devin_wait blocks for minutes; keep this above wait_default_seconds.
 tool_timeout_sec = 900
 ```
+
+## Known limitations
+
+- `devin_run` has no base-branch field yet. Put the base branch in the task text (for example "start from branch `main`").
+- `acu_cap` is advisory in ACP mode: `devin acp` may ignore it and keep the account's own limit (see [Configuration](#configuration)).
+- The npm registry package is not published yet; install with the plugin or from a local build.
 
 ## Tools
 
@@ -151,6 +172,8 @@ npm ci
 npm run build
 npm test
 ```
+
+After changing `src/`, run `npm run bundle` to rebuild the plugin's single-file server (`plugin/server/index.js`, built with esbuild) and commit it. `npm test` fails when the committed bundle is stale.
 
 The tests never start the real `devin`: they run against `test/fake-acp.mjs`, a fake ACP agent that speaks the same protocol over stdio and keeps its sessions in a state file so they survive restarts (like cloud sessions survive a dropped connection).
 

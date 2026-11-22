@@ -1,9 +1,10 @@
 # Dependencies
 node_modules/
 
-# Build output
+# Build output (the plugin bundle in plugin/server/ is tracked)
 dist/
 *.tsbuildinfo
+!plugin/server/
 
 # Test and coverage output
 coverage/
