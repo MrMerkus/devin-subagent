@@ -8,6 +8,40 @@ An MCP server that makes [Devin](https://devin.ai) a native subagent for **Claud
 
 > **Note:** Devin makes commits and pushes under the identity of the Devin account owner (the user logged in to the `devin` CLI), not under the identity of whoever runs Claude Code or Codex.
 
+## Quick start
+
+Needs Node.js 20+, `git`, and the Devin CLI on `PATH`, logged in. In Claude Code:
+
+```text
+/plugin marketplace add MrMerkus/devin-subagent
+/plugin install devin-subagent@devin-subagent
+```
+
+Or build it yourself and register it as an MCP server (Claude Code or Codex, see [Install](#install)):
+
+```sh
+git clone https://github.com/MrMerkus/devin-subagent.git
+cd devin-subagent
+npm ci && npm run build
+claude mcp add --scope user devin -- node "$PWD/dist/index.js"
+```
+
+## Example
+
+Ask the lead agent (with the plugin, it uses the `devin` agent as `subagent_type: "devin"`):
+
+```text
+Use the devin agent: in owner/name, add input validation to the signup form.
+Work on branch devin/signup-validation, mode cloud.
+```
+
+The flow behind it:
+
+1. `devin_run(task=..., mode="cloud", repo=..., branch=...)` starts the session and returns `id`, `url` and `branch`.
+2. `devin_wait(id)` blocks until the status changes.
+3. If the status becomes `question` (typically the last message starts with `SORU:`; see Statuses), answer with `devin_message(id, text)`, then call `devin_wait(id)` again.
+4. If the status is `done`, the last message starts with `BİTTİ:`. It comes back verbatim, and the same text is in `sonuc.md`.
+
 ## Requirements
 
 - Node.js 20 or newer.
