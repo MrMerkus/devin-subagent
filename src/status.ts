@@ -1,7 +1,7 @@
 import type { SessionUpdate } from "./acp/client.js";
 import type { Params } from "./acp/connection.js";
 
-export type RunStatus = "running" | "question" | "idle" | "done" | "error" | "stopped";
+export type RunStatus = "queued" | "running" | "question" | "idle" | "done" | "error" | "stopped";
 
 export const DONE_MARKER = "BİTTİ:";
 export const QUESTION_MARKER = "SORU:";
@@ -106,6 +106,24 @@ function textOf(content: Params): string {
   if (!content) return "";
   if (Array.isArray(content)) return content.map(textOf).join("");
   return content.type === "text" && typeof content.text === "string" ? content.text : "";
+}
+
+export function eventPage(updates: SessionUpdate[], after: number, limit: number) {
+  const events = updates.slice(after, after + limit).map((u, i) => {
+    const type = u.update?.sessionUpdate;
+    const title = u.update?.title;
+    const content = u.update?.content;
+    const text = Array.isArray(content) ? "" : textOf(content);
+    const summary = typeof title === "string" ? title : text;
+    return {
+      index: after + i + 1,
+      type: typeof type === "string" ? type.slice(0, 80) : "unknown",
+      timestamp: createdAtOf(u),
+      summary: summary.slice(0, 240),
+      truncated: summary.length > 240,
+    };
+  });
+  return { events, next_after: after + events.length < updates.length ? after + events.length : null };
 }
 
 /**

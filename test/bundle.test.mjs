@@ -45,6 +45,6 @@ test("bundled server runs from a copy of the plugin directory without node_modul
   const { tools } = await client.listTools();
   assert.deepEqual(
     tools.map((x) => x.name).sort(),
-    ["devin_list", "devin_message", "devin_run", "devin_status", "devin_stop", "devin_wait"],
+    ["devin_events", "devin_list", "devin_message", "devin_run", "devin_run_batch", "devin_status", "devin_stop", "devin_wait", "devin_wait_all"],
   );
 });

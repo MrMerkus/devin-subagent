@@ -1,4 +1,5 @@
 import type { Mode } from "../config.js";
+import type { SessionUpdate } from "../acp/client.js";
 import type { SessionMeta, Transcript } from "../status.js";
 
 export interface SessionRef {
@@ -44,6 +45,7 @@ export interface Observation {
 export interface Loaded {
   meta: SessionMeta | null;
   transcript: Transcript;
+  updates?: SessionUpdate[];
 }
 
 export interface SessionSummary {

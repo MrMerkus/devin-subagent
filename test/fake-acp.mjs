@@ -10,6 +10,7 @@
 // LAGLOAD:<n> (the next n session/load calls after the turn show its final message with empty text),
 // OMITPROMPT (this prompt never shows up in the history, as a cloud history may omit it).
 // <state>.models: printed by `models` instead of the default list.
+// HOLD:<name> keeps an otherwise normal turn running until <state>.release-<name> exists.
 // `fake-acp.mjs models` prints a model list like `devin models`; `acp ... --model <name>` sets the session model.
 import { existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -198,7 +199,8 @@ function alive(pid) {
 function advance() {
   // The process that accepted the prompt finishes it (and answers it); another one only takes over a dead owner's turn.
   const owned = (turn) => turn.owner === undefined || turn.owner === process.pid || !alive(turn.owner);
-  const isDue = (x) => x.mode === MODE && x.turn && x.turn.scenario !== "hang" && now() >= x.turn.finishAt && owned(x.turn);
+  const isDue = (x) => x.mode === MODE && x.turn && x.turn.scenario !== "hang" &&
+    now() >= x.turn.finishAt && owned(x.turn) && (!x.turn.hold || existsSync(`${STATE}.release-${x.turn.hold}`));
   const due = Object.values(read().sessions ?? {}).some(isDue);
   if (!due) return;
   const finished = [];
@@ -368,6 +370,7 @@ async function handle(msg) {
         sess.updatedAt = now();
         sess.turn = {
           scenario,
+          hold: /HOLD:([\w-]+)/.exec(text)?.[1] ?? null,
           finishAt: now() + delay,
           owner: process.pid,
           noReply: /\bNOREPLY\b/.test(text),

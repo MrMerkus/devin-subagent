@@ -229,7 +229,7 @@ export class AcpBackend implements Backend {
 
   async load(ref: SessionRef): Promise<Loaded> {
     const { updates, result } = await this.withClient(ref.mode, (client) => client.loadSession(ref.id, ref.cwd), ref.model ?? null);
-    return { meta: result?._meta ? parseMeta(result._meta) : null, transcript: summarizeTranscript(updates) };
+    return { meta: result?._meta ? parseMeta(result._meta) : null, transcript: summarizeTranscript(updates), updates };
   }
 
   async cancel(ref: SessionRef): Promise<boolean | null> {

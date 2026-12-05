@@ -34,6 +34,21 @@ async function guard(fn: () => Promise<CallToolResult>): Promise<CallToolResult>
 export function createServer(service: Service, cfg: Config): McpServer {
   const server = new McpServer({ name: "devin-subagent", version: VERSION });
   const id = z.string().describe("Session id returned by devin_run (format devin-<hex>)");
+  const tags = z.array(z.string().min(1).max(80)).max(30).optional();
+  const runSchema = {
+    task: z.string().describe("What Devin should do"),
+    mode: z.enum(["cloud", "local"]).describe('"cloud" (devin acp --cloud) or "local" (in-process; local runs are sequential)'),
+    model: z.string().optional().describe("Model for the new session; defaults to the session default"),
+    repo: z.string().describe("Repository: owner/name, a git URL, or (local mode) a checkout path"),
+    branch: z.string().describe(`Branch Devin works on and pushes to; must start with "${cfg.branch_prefix}"`),
+    schema: z.union([z.string(), z.record(z.unknown())]).optional()
+      .describe("Optional JSON Schema the last message must contain a matching JSON object for"),
+    acu_cap: z.number().positive().optional().describe(`ACU cap (default ${cfg.acu_cap ?? "none"})`),
+    pre_command: z.string().optional().describe('Command Devin runs first ("first run this"); the MCP does not set up the environment'),
+    base_branch: z.string().min(1).optional().describe("Starting branch, resolved in the local checkout without fetching"),
+    title: z.string().min(1).max(200).optional(),
+    tags,
+  };
 
   server.registerTool(
     "devin_run",
@@ -43,22 +58,43 @@ export function createServer(service: Service, cfg: Config): McpServer {
         `Starts a Devin session on a task and returns at once with id, URL, model, branch and push permission. ` +
         `The branch must start with "${cfg.branch_prefix}". Rules are appended to the task: push only to that branch, once at the end; ` +
         `the first line of the last message is SORU: or BİTTİ:. Then call devin_wait (one long call, no polling loops).`,
-      inputSchema: {
-        task: z.string().describe("What Devin should do"),
-        mode: z.enum(["cloud", "local"]).describe('"cloud" (devin acp --cloud) or "local" (in-process; local runs are sequential)'),
-        model: z.string().optional().describe("Model for the new session; defaults to the session default"),
-        repo: z.string().describe("Repository: owner/name, a git URL, or (local mode) a checkout path"),
-        branch: z.string().describe(`Branch Devin works on and pushes to; must start with "${cfg.branch_prefix}"`),
-        schema: z
-          .union([z.string(), z.record(z.unknown())])
-          .optional()
-          .describe("Optional JSON Schema the last message must contain a matching JSON object for"),
-        acu_cap: z.number().positive().optional().describe(`ACU cap (default ${cfg.acu_cap ?? "none"})`),
-        pre_command: z.string().optional().describe('Command Devin runs first ("first run this"); the MCP does not set up the environment'),
-      },
+      inputSchema: runSchema,
       annotations: { destructiveHint: false, openWorldHint: true },
     },
     (args) => guard(async () => json(await service.run(args))),
+  );
+
+  server.registerTool(
+    "devin_run_batch",
+    {
+      title: "Start multiple Devin sessions",
+      description: "Returns one result per task in order. Local runs are queued with stable ids and start sequentially.",
+      inputSchema: { runs: z.array(z.object(runSchema)).min(1).max(30) },
+      annotations: { destructiveHint: false, openWorldHint: true },
+    },
+    (args) => guard(async () => json({ runs: await service.runBatch(args.runs) })),
+  );
+
+  server.registerTool(
+    "devin_wait_all",
+    {
+      title: "Wait for any of several Devin sessions",
+      description: "Returns one report per distinct id in first-occurrence order on a turn outcome or timeout. Never cancels sessions. Omit terminal ids from later calls; a reported question or idle does not wake the next call again.",
+      inputSchema: { ids: z.array(id).min(1).max(30), seconds: z.number().nonnegative().optional() },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    (args) => guard(async () => json({ sessions: await service.waitAll(args.ids, args.seconds) })),
+  );
+
+  server.registerTool(
+    "devin_events",
+    {
+      title: "Read Devin session events",
+      description: "Returns a bounded page of event summaries in replay order. Pass next_after to read the next page.",
+      inputSchema: { id, limit: z.number().int().min(1).max(50).optional(), after: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional() },
+      annotations: { readOnlyHint: true, openWorldHint: true },
+    },
+    (args) => guard(async () => json(await service.events(args.id, args.limit, args.after))),
   );
 
   server.registerTool(
@@ -112,7 +148,7 @@ export function createServer(service: Service, cfg: Config): McpServer {
     "devin_message",
     {
       title: "Message a Devin session",
-      description: "Sends a message to the session (e.g. the answer to a SORU:). The session keeps its own model. Then call devin_wait.",
+      description: "Sends a message to the session. An answer to a local question queues at the front if the lock is held. The session keeps its own model. Then call devin_wait.",
       inputSchema: { id, text: z.string().describe("Message text") },
       annotations: { destructiveHint: false, openWorldHint: true },
     },
@@ -123,7 +159,7 @@ export function createServer(service: Service, cfg: Config): McpServer {
     "devin_stop",
     {
       title: "Stop a Devin session",
-      description: "Cancels the session's current turn.",
+      description: "Stops an unstarted queued run or cancels the session's current turn.",
       inputSchema: { id },
       annotations: { destructiveHint: true, openWorldHint: true },
     },
@@ -138,10 +174,12 @@ export function createServer(service: Service, cfg: Config): McpServer {
       inputSchema: {
         mode: z.enum(["cloud", "local"]).optional().describe('Default "cloud"'),
         limit: z.number().int().positive().max(200).optional().describe("Default 20"),
+        title: z.string().optional().describe("Case-insensitive title substring"),
+        tags: tags.describe("Match all given tags"),
       },
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
-    (args) => guard(async () => json(await service.list(args.mode, args.limit))),
+    (args) => guard(async () => json(await service.list(args.mode, args.limit, args))),
   );
 
   return server;

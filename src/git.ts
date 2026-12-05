@@ -9,10 +9,24 @@ function git(args: string[], cwd?: string): Promise<string> {
     execFile(
       "git",
       ["-c", "protocol.ext.allow=never", ...args],
-      { cwd, timeout: 30_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, maxBuffer: 16 * 1024 * 1024 },
+      { cwd, timeout: 30_000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1" }, maxBuffer: 16 * 1024 * 1024 },
       (err, stdout, stderr) => (err ? reject(new Error((stderr || err.message).trim())) : resolve(stdout)),
     );
   });
+}
+
+export async function localBase(cwd: string, branch: string): Promise<string> {
+  const ref = `refs/heads/${branch}`;
+  try {
+    await git(["check-ref-format", ref], cwd);
+    return (await git(["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], cwd)).trim();
+  } catch {
+    throw new Error(`base_branch ${JSON.stringify(branch)} is not a local branch in ${cwd}; no fetch was attempted`);
+  }
+}
+
+export async function createLocalBranch(cwd: string, branch: string, base: string): Promise<void> {
+  await git(["branch", "--", branch, base], cwd);
 }
 
 function isDir(path: string): boolean {

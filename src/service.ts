@@ -1,12 +1,13 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Config, Mode } from "./config.js";
 import { ReconnectExhaustedError, NotImplementedError, type Backend, type SessionRef } from "./backend/types.js";
-import { diffHeads, lsRemoteHeads, resolveRemote, violationsOf, type BranchChange, type Heads } from "./git.js";
-import { acquireLock, withFileLockSync, writeLockOwner, type Lock } from "./lock.js";
+import { createLocalBranch, diffHeads, localBase, lsRemoteHeads, resolveRemote, violationsOf, type BranchChange, type Heads } from "./git.js";
+import { acquireLock, LockBusyError, withFileLockSync, writeLockOwner, type Lock } from "./lock.js";
 import { buildFollowUp, buildTask, pushRule, validateRunInput, ValidationError } from "./rules.js";
-import { classify, listSaysTurnOver, type Classification, type RunStatus, type SessionMeta, type Transcript } from "./status.js";
+import { classify, eventPage, listSaysTurnOver, type Classification, type RunStatus, type SessionMeta, type Transcript } from "./status.js";
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const FINAL: ReadonlySet<RunStatus> = new Set(["done", "error", "stopped"]);
@@ -26,6 +27,12 @@ function acuNote(requested: number | null, effective: unknown): string {
 
 export interface RunRecord {
   id: string;
+  backendId?: string;
+  queued?: boolean;
+  stoppedBeforeStart?: boolean;
+  startError?: string;
+  title?: string;
+  tags?: string[];
   mode: Mode;
   repo: string | null;
   branch: string | null;
@@ -58,6 +65,9 @@ export interface RunInput {
   schema?: unknown;
   acu_cap?: number;
   pre_command?: string;
+  base_branch?: string;
+  title?: string;
+  tags?: string[];
 }
 
 export interface RunResponse {
@@ -115,6 +125,8 @@ interface Snapshot {
   reload?: boolean;
 }
 
+type QueueEntry = { rec: RunRecord } & ({ input: RunInput; base?: string } | { reply: string });
+
 /** First delay before reloading a history that lags behind the listing; doubles up to the poll interval. */
 const RELOAD_BACKOFF_MS = 1000;
 
@@ -133,6 +145,11 @@ export class Service {
   private readonly lockPath: string;
   private runs = new Map<string, RunRecord>();
   private locks = new Map<string, Lock>();
+  private readonly queue: QueueEntry[] = [];
+  private readonly dispatched = new Set<string>();
+  private draining?: Promise<void>;
+  private retry?: NodeJS.Timeout;
+  private closing = false;
   private loadCache = new Map<string, { key: string; transcript: Transcript; meta: SessionMeta | null }>();
 
   constructor(
@@ -146,17 +163,117 @@ export class Service {
     this.runsPath = join(cfg.state_dir, "runs.json");
     this.lockPath = join(cfg.state_dir, "local.lock");
     this.readRuns();
-    backend.onTurnEnd((id) => this.releaseLock(id));
+    backend.onTurnEnd((id) => this.releaseLock(this.publicId(id)));
   }
 
   async close(): Promise<void> {
+    this.closing = true;
+    clearTimeout(this.retry);
+    await this.draining;
+    for (const { rec } of this.queue.splice(0)) this.failStart(rec, "server closed before the run started");
     for (const id of [...this.locks.keys()]) this.releaseLock(id);
     await this.backend.close();
   }
 
-  async run(input: RunInput): Promise<RunResponse> {
+  private validate(input: RunInput): void {
     validateRunInput(input, this.cfg.branch_prefix);
     if (input.mode !== "cloud" && input.mode !== "local") throw new ValidationError('mode must be "cloud" or "local"');
+  }
+
+  async run(input: RunInput): Promise<RunResponse> {
+    this.validate(input);
+    return this.start(input, await this.resolveBase(input));
+  }
+
+  private async resolveBase(input: RunInput): Promise<string | undefined> {
+    if (input.base_branch === undefined) return;
+    const repo = input.repo.trim();
+    if (!isDir(repo)) {
+      const matches = await Promise.all([resolveRemote(this.cwd), resolveRemote(repo)])
+        .then(([here, requested]) => here === requested, () => false);
+      if (!matches) throw new ValidationError("base_branch requires a local checkout of the requested repository; no fetch was attempted");
+    }
+    return localBase(isDir(repo) ? repo : this.cwd, input.base_branch);
+  }
+
+  async runBatch(inputs: RunInput[]): Promise<Array<RunResponse | { status: "error"; error: string }>> {
+    inputs.forEach((input) => this.validate(input));
+    const bases = await Promise.all(inputs.map((input) => this.resolveBase(input)));
+    return Promise.all(inputs.map(async (input, i) => {
+      const base = bases[i];
+      if (input.mode === "cloud") {
+        try { return await this.start(input, base); }
+        catch (err) { return { status: "error", error: String(err) }; }
+      }
+      const id = `devin-queued-${randomUUID()}`;
+      const rec: RunRecord = {
+        id, mode: input.mode, repo: input.repo.trim(), branch: input.branch.trim(),
+        cwd: this.cwd, remote: null, before: null, remoteError: "run has not started",
+        model: input.model ?? this.cfg.default_model, url: null, acuCap: input.acu_cap ?? this.cfg.acu_cap,
+        title: input.title, tags: input.tags,
+        queued: true, createdAt: new Date().toISOString(), stoppedByUs: false, lastReported: "queued", turns: 0,
+        resultPath: join(this.cfg.state_dir, "results", id, "sonuc.md"),
+      };
+      this.save(rec);
+      this.queue.push({ input, rec, base });
+      this.kickQueue();
+      return this.runResponse(rec, "queued");
+    }));
+  }
+
+  private kickQueue(): void {
+    if (this.closing || this.draining || this.retry || this.locks.size || !this.queue.length) return;
+    this.draining = this.drainQueue().finally(() => {
+      this.draining = undefined;
+      this.kickQueue();
+    });
+  }
+
+  private async drainQueue(): Promise<void> {
+    while (!this.closing && !this.locks.size && this.queue.length) {
+      const entry = this.queue[0]!;
+      const { rec } = entry;
+      try {
+        if ("reply" in entry) {
+          const lock = await acquireLock(this.lockPath, rec.id);
+          if (!this.queue.includes(entry)) {
+            lock.release();
+          } else {
+            this.dispatched.add(rec.id);
+            this.locks.set(rec.id, lock);
+            await this.sendMessage(rec, entry.reply);
+          }
+        } else {
+          await this.start(entry.input, entry.base, rec);
+        }
+      } catch (err) {
+        if (err instanceof LockBusyError && this.queue.includes(entry) && !this.dispatched.has(rec.id)) {
+          if (!this.closing) this.retry = setTimeout(() => {
+            this.retry = undefined;
+            this.kickQueue();
+          }, 100);
+          return;
+        }
+        if (this.queue.includes(entry)) this.failStart(rec, String(err));
+      } finally {
+        this.dispatched.delete(rec.id);
+      }
+      this.removeQueued(entry);
+    }
+  }
+
+  private removeQueued(entry: QueueEntry): void {
+    const index = this.queue.indexOf(entry);
+    if (index !== -1) this.queue.splice(index, 1);
+  }
+
+  private failStart(rec: RunRecord, reason: string): void {
+    rec.queued = false;
+    rec.startError = reason;
+    this.save(rec);
+  }
+
+  private async start(input: RunInput, base?: string, queued?: RunRecord): Promise<RunResponse> {
     const repo = input.repo.trim();
     const branch = input.branch.trim();
     const cwd = input.mode === "local" && isDir(repo) ? repo : this.cwd;
@@ -164,6 +281,8 @@ export class Service {
     let lock: Lock | null = null;
     if (input.mode === "local") lock = await acquireLock(this.lockPath, "a starting local run");
     try {
+      if (queued?.stoppedBeforeStart) return this.runResponse(queued, "stopped");
+      if (base && input.mode === "local") await createLocalBranch(cwd, branch, base);
       let remote: string | null = null;
       let before: Heads | null = null;
       let remoteError: string | null = null;
@@ -173,14 +292,20 @@ export class Service {
       } catch (err) {
         remoteError = (err as Error).message;
       }
+      if (queued?.stoppedBeforeStart) return this.runResponse(queued, "stopped");
+      if (queued) this.dispatched.add(queued.id);
       const created = await this.backend.create({
         mode: input.mode,
         cwd,
         model: input.model ?? this.cfg.default_model,
         acuCap,
       });
-      const rec: RunRecord = {
-        id: created.id,
+      const active: RunRecord = {
+        id: queued?.id ?? created.id,
+        backendId: queued ? created.id : undefined,
+        queued: Boolean(queued),
+        title: input.title,
+        tags: input.tags,
         mode: input.mode,
         repo,
         branch,
@@ -197,8 +322,9 @@ export class Service {
         stoppedByUs: false,
         lastReported: "running",
         turns: 1,
-        resultPath: join(this.cfg.state_dir, "results", created.id, "sonuc.md"),
+        resultPath: queued?.resultPath ?? join(this.cfg.state_dir, "results", created.id, "sonuc.md"),
       };
+      const rec = queued ? Object.assign(queued, active) : active;
       if (lock) {
         this.locks.set(rec.id, lock);
         writeLockOwner(this.lockPath, rec.id);
@@ -209,11 +335,13 @@ export class Service {
         repo,
         branch,
         schema: input.schema,
+        base: base ? { branch: input.base_branch!, commit: base, created: input.mode === "local" } : undefined,
         preCommand: input.pre_command,
         extraRules: this.cfg.task_rules,
       });
       const sentAt = this.now();
       await this.backend.prompt(this.ref(rec), text);
+      rec.queued = false;
       rec.lastPromptAt = sentAt;
       this.save(rec);
       if (!rec.url || rec.maxAcuLimit == null) {
@@ -227,24 +355,34 @@ export class Service {
         }
       }
       lock = null;
-      return {
-        id: rec.id,
-        url: rec.url,
-        mode: rec.mode,
-        model: rec.model,
-        ...(created.modelNote ? { model_note: created.modelNote } : {}),
-        branch,
-        push_permission: pushRule(branch),
-        acu_cap: acuCap,
-        max_acu_limit: rec.maxAcuLimit ?? null,
-        acu_cap_note: acuNote(acuCap, rec.maxAcuLimit ?? null),
-        status: "running",
-        result_path: rec.resultPath,
-        ...this.remoteCheck(rec.before !== null, rec.remoteError),
-      };
+      return this.runResponse(rec, "running", created.modelNote);
     } finally {
-      lock?.release();
+      if (lock) {
+        const owner = [...this.locks.entries()].find(([, held]) => held === lock)?.[0];
+        if (owner) this.releaseLock(owner);
+        else lock.release();
+      }
     }
+  }
+
+  private runResponse(rec: RunRecord, status: RunStatus, modelNote?: string): RunResponse {
+    const branch = rec.branch!;
+    const acuCap = rec.acuCap;
+    return {
+      id: rec.id,
+      url: rec.url,
+      mode: rec.mode,
+      model: rec.model,
+      ...(modelNote ? { model_note: modelNote } : {}),
+      branch,
+      push_permission: pushRule(branch),
+      acu_cap: acuCap,
+      max_acu_limit: rec.maxAcuLimit ?? null,
+      acu_cap_note: acuNote(acuCap, rec.maxAcuLimit ?? null),
+      status,
+      result_path: rec.resultPath,
+      ...this.remoteCheck(rec.before !== null, rec.remoteError),
+    };
   }
 
   async wait(id: string, seconds?: number, onTick?: (elapsedSeconds: number, status: RunStatus) => void): Promise<StatusReport> {
@@ -276,19 +414,78 @@ export class Service {
     return { ...report, timed_out: timedOut, waited_seconds: Math.round((Date.now() - started) / 100) / 10 };
   }
 
+  async waitAll(ids: string[], seconds?: number): Promise<StatusReport[]> {
+    const records = [...new Set(ids)].map((id) => this.get(id));
+    const baseline = records.map((rec) => rec.lastReported);
+    const started = Date.now();
+    const deadline = started + 1000 * Math.max(0, Math.min(seconds ?? this.cfg.wait_default_seconds, this.cfg.wait_max_seconds));
+    const poll = this.cfg.poll_interval_seconds * 1000;
+    const snaps: Snapshot[] = records.map((rec) => ({ status: rec.queued ? "queued" : "running", meta: null }));
+    const isReady = (status: RunStatus, i: number) => FINAL.has(status) || (TURN_OVER.has(status) && status !== baseline[i]);
+    let delay = RELOAD_BACKOFF_MS;
+    for (let first = true; first || Date.now() < deadline; first = false) {
+      let wake!: () => void;
+      const outcome = new Promise<void>((resolve) => { wake = resolve; });
+      const observed = Promise.all(records.map(async (rec, i) => {
+        const snap = await this.snapshotOrError(rec, false);
+        snaps[i] = snap;
+        if (isReady(snap.status, i)) wake();
+      }));
+      let timer: NodeJS.Timeout | undefined;
+      const remaining = deadline - Date.now();
+      // Give a zero-second call one observation. Otherwise an unrelated reconnect must not delay a ready result.
+      const expired = remaining > 0 ? new Promise<void>((resolve) => { timer = setTimeout(resolve, remaining); }) : observed;
+      try {
+        await Promise.race([observed, outcome, expired]);
+      } finally {
+        clearTimeout(timer);
+      }
+      if (snaps.some(({ status }, i) => isReady(status, i)) || Date.now() >= deadline || !records.length) break;
+      const reload = snaps.some((snap) => snap.reload);
+      await sleep(Math.max(0, Math.min(reload ? delay : poll, poll, deadline - Date.now())));
+      delay = reload ? Math.min(delay * 2, Math.max(poll, RELOAD_BACKOFF_MS)) : RELOAD_BACKOFF_MS;
+    }
+    const timedOut = !snaps.some(({ status }, i) => isReady(status, i));
+    const reports = await Promise.all(records.map((rec, i) => this.finish(rec, snaps[i]!)));
+    return reports.map((report, i) => {
+      const rec = records[i]!;
+      rec.lastReported = report.status;
+      this.save(rec);
+      return { ...report, timed_out: timedOut, waited_seconds: Math.round((Date.now() - started) / 100) / 10 };
+    });
+  }
+
   /** Read-only: replays the history to read the last message; never sends anything to the session. */
   async status(id: string): Promise<StatusReport> {
     const rec = this.get(id);
     return this.finish(rec, await this.snapshotOrError(rec, true));
   }
 
-  async message(id: string, text: string): Promise<{ id: string; status: RunStatus; model: string | null; sent: true }> {
+  async message(id: string, text: string): Promise<{ id: string; status: RunStatus; model: string | null; sent: boolean }> {
     if (!text || !text.trim()) throw new ValidationError("text is required");
     const rec = this.get(id);
+    if (rec.queued || rec.startError || rec.stoppedBeforeStart) throw new ValidationError("session is not ready for a message");
     if (rec.mode === "local" && !this.locks.has(rec.id)) {
-      const lock = await acquireLock(this.lockPath, rec.id);
-      this.locks.set(rec.id, lock);
+      try {
+        const lock = await acquireLock(this.lockPath, rec.id);
+        this.locks.set(rec.id, lock);
+      } catch (err) {
+        if (!(err instanceof LockBusyError) ||
+          (rec.lastReported !== "question" && (await this.snapshotOrError(rec, false)).status !== "question")) throw err;
+        if (rec.queued) throw new ValidationError("an answer is already queued");
+        rec.queued = true;
+        rec.lastReported = "queued";
+        this.save(rec);
+        this.queue.unshift({ rec, reply: text });
+        this.kickQueue();
+        return { id: rec.id, status: "queued", model: rec.model, sent: false };
+      }
     }
+    await this.sendMessage(rec, text);
+    return { id: rec.id, status: "running", model: rec.model, sent: true };
+  }
+
+  private async sendMessage(rec: RunRecord, text: string): Promise<void> {
     const sentAt = this.now();
     try {
       await this.backend.prompt(this.ref(rec), buildFollowUp(text, rec.branch));
@@ -297,16 +494,28 @@ export class Service {
       throw err;
     }
     rec.stoppedByUs = false;
+    rec.queued = false;
     rec.lastReported = "running";
     rec.turns++;
     rec.lastPromptAt = sentAt;
     this.loadCache.delete(rec.id);
     this.save(rec);
-    return { id: rec.id, status: "running", model: rec.model, sent: true };
   }
 
   async stop(id: string): Promise<{ id: string; status: RunStatus; cancel_confirmed: boolean | null }> {
     const rec = this.get(id);
+    if (rec.stoppedBeforeStart) return { id: rec.id, status: "stopped", cancel_confirmed: null };
+    if (rec.queued && !this.dispatched.has(rec.id)) {
+      const entry = this.queue.find((item) => item.rec === rec);
+      if (entry) this.removeQueued(entry);
+      rec.queued = false;
+      rec.stoppedByUs = true;
+      rec.stoppedBeforeStart = entry ? "input" in entry : !rec.backendId;
+      rec.lastReported = "stopped";
+      this.save(rec);
+      return { id: rec.id, status: "stopped", cancel_confirmed: null };
+    }
+    if (rec.queued || rec.startError) throw new ValidationError("session is not ready to stop");
     const confirmed = await this.backend.cancel(this.ref(rec));
     rec.stoppedByUs = true;
     this.releaseLock(rec.id);
@@ -314,11 +523,19 @@ export class Service {
     return { id: rec.id, status: "stopped", cancel_confirmed: confirmed };
   }
 
-  async list(mode: Mode = "cloud", limit = 20): Promise<Array<Record<string, unknown>>> {
+  async events(id: string, limit = 20, after = 0) {
+    const rec = this.get(id);
+    if (rec.queued || rec.startError || rec.stoppedBeforeStart) return { id: rec.id, ...eventPage([], after, limit) };
+    const loaded = await this.backend.load(this.ref(rec));
+    return { id: rec.id, ...eventPage(loaded.updates ?? [], after, limit) };
+  }
+
+  async list(mode: Mode = "cloud", limit = 20, filters: { title?: string; tags?: string[] } = {}): Promise<Array<Record<string, unknown>>> {
     this.readRuns();
-    const sessions = await this.backend.list(mode, limit);
-    return sessions.map((s) => {
-      const rec = this.runs.get(s.id);
+    const sessions = await this.backend.list(mode, filters.title || filters.tags?.length ? 200 : limit);
+    const listed = sessions.map((s) => {
+      const id = this.publicId(s.id);
+      const rec = this.runs.get(id);
       const c = classify({
         meta: s.meta,
         inFlight: false,
@@ -326,20 +543,38 @@ export class Service {
         turnEnded: false,
       });
       return {
-        id: s.id,
-        status: c.status === "needs_transcript" ? "turn_finished" : c.status,
+        id,
+        status: rec?.queued ? "queued" : c.status === "needs_transcript" ? "turn_finished" : c.status,
         session_status: s.meta.statusEnum,
-        title: s.title,
+        title: rec?.title ?? s.title,
+        tags: rec?.tags ?? [],
         url: s.meta.url,
         updated_at: s.meta.updatedAt,
         tracked: Boolean(rec),
         ...(rec ? { branch: rec.branch, mode: rec.mode } : {}),
       };
     });
+    const listedIds = new Set(listed.map((s) => s.id));
+    for (const rec of this.runs.values()) {
+      if (rec.mode !== mode || listedIds.has(rec.id) || (!rec.queued && !rec.startError && !rec.stoppedBeforeStart)) continue;
+      listed.unshift({
+        id: rec.id, status: rec.queued ? "queued" : rec.stoppedBeforeStart ? "stopped" : "error", session_status: null,
+        title: rec.title ?? null, tags: rec.tags ?? [], url: rec.url, updated_at: rec.createdAt,
+        tracked: true, branch: rec.branch, mode: rec.mode,
+      });
+    }
+    return listed.filter((s) =>
+      (!filters.title || s.title?.toLowerCase().includes(filters.title.toLowerCase())) &&
+      (!filters.tags || filters.tags.every((tag) => s.tags.includes(tag))),
+    ).slice(0, limit);
+  }
+
+  private publicId(backendId: string): string {
+    return [...this.runs.values()].find((rec) => rec.backendId === backendId)?.id ?? backendId;
   }
 
   private ref(rec: RunRecord): SessionRef {
-    return { id: rec.id, mode: rec.mode, cwd: rec.cwd, model: rec.spawnModel ?? null };
+    return { id: rec.backendId ?? rec.id, mode: rec.mode, cwd: rec.cwd, model: rec.spawnModel ?? null };
   }
 
   private get(id: string): RunRecord {
@@ -376,6 +611,9 @@ export class Service {
   }
 
   private async snapshotOrError(rec: RunRecord, forceLoad: boolean): Promise<Snapshot> {
+    if (rec.stoppedBeforeStart) return { status: "stopped", meta: null, unreachable: true };
+    if (rec.queued) return { status: "queued", meta: null, unreachable: true };
+    if (rec.startError) return { status: "error", reason: rec.startError, meta: null, unreachable: true };
     try {
       return await this.snapshot(rec, forceLoad);
     } catch (err) {
@@ -417,7 +655,7 @@ export class Service {
     if (reload) this.reloadPending.add(rec.id);
     else this.reloadPending.delete(rec.id);
     // The session/prompt response may never arrive (cloud connection dropped): the listing wins.
-    if (obs.turn.inFlight && TURN_OVER.has(c.status) && listSaysTurnOver(obs.meta)) this.backend.abandonTurn(rec.id);
+    if (obs.turn.inFlight && TURN_OVER.has(c.status) && listSaysTurnOver(obs.meta)) this.backend.abandonTurn(ref.id);
     return { status: c.status, reason: "reason" in c ? c.reason : undefined, meta, transcript, ...(reload ? { reload } : {}) };
   }
 
@@ -461,7 +699,7 @@ export class Service {
       }
     }
     if (snap.meta?.maxAcuLimit != null && snap.meta.maxAcuLimit !== rec.maxAcuLimit) rec.maxAcuLimit = snap.meta.maxAcuLimit;
-    if (snap.status !== "running") this.releaseLock(rec.id);
+    if (snap.status !== "running" && snap.status !== "queued") this.releaseLock(rec.id);
     if (snap.meta?.url && !rec.url) rec.url = snap.meta.url;
     let after: Heads | null = null;
     let remoteError = rec.remoteError;
@@ -554,6 +792,7 @@ export class Service {
     if (!lock) return;
     this.locks.delete(id);
     lock.release();
+    this.kickQueue();
   }
 
   private readRuns(): void {

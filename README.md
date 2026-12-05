@@ -129,16 +129,22 @@ tool_timeout_sec = 900
 | Tool | What it does |
 | --- | --- |
 | `devin_run(task, mode, model?, repo, branch, schema?, acu_cap?, pre_command?)` | Starts a session and returns in one response: `id`, `url`, `model`, `branch`, `push_permission`, `result_path`, `acu_cap`, `max_acu_limit`, `acu_cap_note`. `model` is checked against `devin models` (unknown names are rejected), passed as `devin acp --model <model>`, and the reported `model` is the one the session says it uses. `pre_command` is prepended to the task as "first run this" (the MCP does not set up the environment). `mode` is `cloud` or `local`; local runs are sequential (a lock). |
+| `devin_run_batch(runs)` | Starts several runs in one call. Each entry accepts the same fields as `devin_run`. Results are in input order; local entries return a stable `id` and `queued`, then start in order as the local lock becomes available. |
 | `devin_wait(id, seconds?)` | Blocks until the status changes (default 600 s) and returns it with the branch tip, VIOLATION lines and the last message. Disconnects are retried internally; when the retry cap is exceeded the result is `error`. |
+| `devin_wait_all(ids, seconds?)` | Returns one report per distinct id in first-occurrence order when any session reaches a new question or idle state, a terminal state, or the timeout. It does not stop other runs. Reuse the ids to wait past an already reported question or idle state; omit terminal ids to keep waiting on the rest. |
+| `devin_events(id, limit?, after?)` | Returns event summaries in history order. The default page size is 20 (max 50); use `next_after` as the next `after` until it is `null`. Long summaries are clipped. |
 | `devin_status(id)` | Read-only: status and last message. Sends nothing to the session. |
-| `devin_message(id, text)` | Sends a message (e.g. the answer to a `SORU:`). The session keeps its own model. |
-| `devin_stop(id)` | Cancels the current turn and waits (up to 5 s) for Devin to end it; `cancel_confirmed` says whether it did. |
-| `devin_list(mode?, limit?)` | Recent sessions with a coarse status. |
+| `devin_message(id, text)` | Sends a message (e.g. the answer to a `SORU:`). If another local turn holds the lock, an answer to a local question goes to the front of the queue (`queued`, `sent: false`) without interrupting that turn. The session keeps its own model. |
+| `devin_stop(id)` | Removes a queued run that has not started (`stopped`, `cancel_confirmed: null`), or cancels the current turn and waits (up to 5 s) for Devin to end it. |
+| `devin_list(mode?, limit?, title?, tags?)` | Recent sessions with a coarse status. Filters by a case-insensitive title substring and requires every requested tag. |
+
+`devin_run` and each batch entry also accept `base_branch`, `title`, and `tags`. A base branch must already exist in the local checkout; a missing base fails without fetching. In local mode the MCP creates the work branch at the resolved commit before starting Devin. In cloud mode it tells Devin to create the branch at that exact commit, which must also be available in the cloud checkout. Titles and tags are stored by the MCP for listing.
 
 Statuses:
 
 | Status | Meaning |
 | --- | --- |
+| `queued` | A local batch entry is waiting for the local lock or is starting. |
 | `running` | Devin is working (the report includes the current tip of the branch). |
 | `question` | The last message starts with `SORU:`, the session has a pending request, or the listing has `userActionRequired` (e.g. `Answer question`, reported as `user_action_required`). |
 | `idle` | The turn finished and the last message has no marker (full text returned). |

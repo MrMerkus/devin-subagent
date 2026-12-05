@@ -46,7 +46,7 @@ test("permission: reject-kind option is chosen, cancelled when none", () => {
   assert.deepEqual(choosePermission({ options }, true), { outcome: { outcome: "selected", optionId: "a" } });
 });
 
-test("stdio: the built server starts and lists the six tools", async (t) => {
+test("stdio: the built server starts and lists the nine tools", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "devin-subagent-stdio-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const config = join(root, "config.json");
@@ -60,7 +60,9 @@ test("stdio: the built server starts and lists the six tools", async (t) => {
   await client.connect(transport);
   t.after(() => client.close());
   const { tools } = await client.listTools();
-  assert.deepEqual(tools.map((x) => x.name).sort(), ["devin_list", "devin_message", "devin_run", "devin_status", "devin_stop", "devin_wait"]);
+  assert.deepEqual(tools.map((x) => x.name).sort(), [
+    "devin_events", "devin_list", "devin_message", "devin_run", "devin_run_batch", "devin_status", "devin_stop", "devin_wait", "devin_wait_all",
+  ]);
   const list = await client.callTool({ name: "devin_list", arguments: {} });
   assert.equal(list.isError, undefined);
   assert.deepEqual(JSON.parse(list.content[0].text), []);

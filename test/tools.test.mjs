@@ -269,6 +269,136 @@ test("local: runs are sequential (lock)", async (t) => {
   await call("devin_wait", { id: third.id, seconds: 10 });
 });
 
+test("batch: three local runs queue; wait_all returns a question without stopping the next run", async (t) => {
+  const { call, runArgs, fake, repo } = await setup(t);
+  const { runs } = await call("devin_run_batch", {
+    runs: ["SCENARIO:question", "SCENARIO:done DELAY:1800", "SCENARIO:done"].map((task, i) =>
+      runArgs(task, { mode: "local", branch: `devin/batch-${i}`, title: `Batch ${i}`, tags: ["batch"], ...(i === 2 ? { base_branch: "main" } : {}) })),
+  });
+  assert.equal(new Set(runs.map((run) => run.id)).size, 3);
+  assert.deepEqual(runs.map((run) => run.status), ["queued", "queued", "queued"]);
+  const ids = runs.map((run) => run.id);
+  const next = await call("devin_wait", { id: ids[1], seconds: 3 });
+  assert.equal(next.status, "running");
+  const first = await call("devin_wait_all", { ids, seconds: 5 });
+  assert.deepEqual(first.sessions.map((s) => s.status), ["question", "running", "queued"]);
+  assert.match(first.sessions[0].last_message, /^SORU:/);
+  assert.equal(first.sessions[0].timed_out, false);
+  const second = await call("devin_wait_all", { ids, seconds: 5 });
+  assert.equal(second.sessions[1].status, "done");
+  assert.match(second.sessions[1].last_message, /^BİTTİ:/);
+  const third = await call("devin_wait_all", { ids: [ids[2]], seconds: 5 });
+  assert.equal(third.sessions[0].status, "done");
+  assert.equal(repo.head("devin/batch-2"), repo.head("main"));
+  const again = await call("devin_wait_all", { ids: [ids[1]], seconds: 5 });
+  assert.equal(again.sessions[0].status, "done");
+  assert.equal(again.sessions[0].timed_out, false);
+  assert.equal(fake.calls("session/cancel").length, 0);
+  const filtered = await call("devin_list", { mode: "local", title: "batch 1", tags: ["batch"], limit: 1 });
+  assert.equal(filtered[0].id, ids[1]);
+  assert.deepEqual(filtered[0].tags, ["batch"]);
+  const excluded = await call("devin_list", { mode: "local", tags: ["batch", "other"] });
+  assert.equal(excluded[0], undefined);
+});
+
+test("batch: a queued answer resumes the question before the next unstarted run", async (t) => {
+  const { call, runArgs, fake, stateFile } = await setup(t);
+  const { runs } = await call("devin_run_batch", {
+    runs: ["SCENARIO:question JOB:first", "SCENARIO:done HOLD:second JOB:second", "SCENARIO:done JOB:third"]
+      .map((task) => runArgs(task, { mode: "local" })),
+  });
+  const [first, second, third] = runs.map((r) => r.id);
+  assert.equal((await call("devin_wait_all", { ids: [first] })).sessions[0].status, "question");
+  assert.equal((await call("devin_wait", { id: second, seconds: 2 })).status, "running");
+  const reply = await call("devin_message", { id: first, text: "SCENARIO:done JOB:reply" });
+  assert.equal(reply.status, "queued");
+  assert.equal(reply.sent, false);
+  assert.equal((await call("devin_status", { id: first })).status, "queued");
+  assert.equal(fake.calls("session/prompt").length, 2);
+  writeFileSync(`${stateFile}.release-second`, "");
+  assert.equal((await call("devin_wait_all", { ids: [second] })).sessions[0].status, "done");
+  assert.equal((await call("devin_wait_all", { ids: [first] })).sessions[0].status, "done");
+  assert.equal((await call("devin_wait_all", { ids: [third] })).sessions[0].status, "done");
+  const prompts = fake.calls("session/prompt");
+  assert.deepEqual(prompts.map((p) => /JOB:(\w+)/.exec(p.params.prompt[0].text)[1]), ["first", "second", "reply", "third"]);
+  assert.equal(prompts[0].sessionId, prompts[2].sessionId);
+  assert.equal(fake.calls("session/cancel").length, 0);
+});
+
+test("batch: stopping a queued run never opens an ACP session", async (t) => {
+  const { call, runArgs, fake, stateFile } = await setup(t);
+  const { runs } = await call("devin_run_batch", {
+    runs: ["SCENARIO:done HOLD:first", "SCENARIO:done", "SCENARIO:done"].map((task) => runArgs(task, { mode: "local" })),
+  });
+  const [first, second, third] = runs.map((r) => r.id);
+  assert.equal((await call("devin_wait", { id: first, seconds: 2 })).status, "running");
+  assert.equal((await call("devin_stop", { id: second })).status, "stopped");
+  assert.equal((await call("devin_wait", { id: second })).status, "stopped");
+  assert.equal((await call("devin_wait_all", { ids: [second] })).sessions[0].status, "stopped");
+  assert.equal(fake.calls("session/new").length, 1);
+  writeFileSync(`${stateFile}.release-first`, "");
+  assert.equal((await call("devin_wait_all", { ids: [third] })).sessions[0].status, "done");
+  assert.equal(fake.calls("session/new").length, 2);
+  assert.equal(fake.calls("session/cancel").length, 0);
+});
+
+test("wait_all: repeated ids yield one report in first-occurrence order", async (t) => {
+  const { call, runArgs } = await setup(t);
+  const { runs } = await call("devin_run_batch", { runs: [runArgs("SCENARIO:hang"), runArgs("SCENARIO:hang")] });
+  const [a, b] = runs.map((r) => r.id);
+  const { sessions } = await call("devin_wait_all", { ids: [b, a, b, a], seconds: 0 });
+  assert.deepEqual(sessions.map((s) => s.id), [b, a]);
+});
+
+test("base_branch: creates a local work branch at the requested tip; missing base never starts ACP", async (t) => {
+  const { call, runArgs, fake, repo } = await setup(t);
+  const start = (base_branch) => call("devin_run", runArgs("SCENARIO:done", {
+    mode: "local", base_branch, branch: "devin/from-base",
+  }));
+  const base = repo.head("main");
+  repo.push("ahead");
+  assert.match((await start("missing")).error, /base_branch "missing".*no fetch/);
+  assert.equal(fake.calls("session/new").length, 0);
+  const run = await start("main");
+  assert.equal(run.status, "running");
+  assert.equal(repo.head("devin/from-base"), base);
+  assert.equal((await call("devin_wait", { id: run.id })).status, "done");
+});
+
+test("events: replays bounded summaries with an exclusive offset", async (t) => {
+  const { call, runArgs } = await setup(t);
+  const { id } = await call("devin_run", runArgs(`SCENARIO:done ${"x".repeat(500)}`));
+  await call("devin_wait", { id });
+  const first = await call("devin_events", { id, limit: 1 });
+  assert.equal(first.events[0].index, 1);
+  assert.equal(first.next_after, 1);
+  const next = await call("devin_events", { id, after: first.next_after });
+  assert.equal(next.events[0].index, 2);
+  const prompt = next.events.find((e) => e.type === "user_message_chunk");
+  assert.equal(prompt.summary.length, 240);
+  assert.equal(prompt.truncated, true);
+  assert.ok(next.events.some((e) => e.type === "agent_message_chunk" && e.summary.startsWith("BİTTİ:")));
+  assert.equal(next.next_after, null);
+});
+
+test("wait_all: timeout leaves running sessions untouched", async (t) => {
+  const { call, runArgs, fake } = await setup(t);
+  const { runs } = await call("devin_run_batch", { runs: [runArgs("SCENARIO:hang"), runArgs("SCENARIO:hang")] });
+  const result = await call("devin_wait_all", { ids: runs.map((r) => r.id), seconds: 0.1 });
+  assert.deepEqual(result.sessions.map((s) => [s.status, s.timed_out]), [["running", true], ["running", true]]);
+  assert.equal(fake.calls("session/cancel").length, 0);
+});
+
+test("wait_all: reconnects after a dropped ACP connection", async (t) => {
+  const { call, runArgs, fake } = await setup(t);
+  const { id } = await call("devin_run", runArgs("SCENARIO:done DELAY:300"));
+  fake.crashOn("session/list");
+  const { sessions } = await call("devin_wait_all", { ids: [id], seconds: 10 });
+  assert.equal(sessions[0].status, "done");
+  assert.match(sessions[0].last_message, /^BİTTİ:/);
+  assert.ok(fake.state().spawns.length >= 2);
+});
+
 test("api backend: only an interface with not-implemented errors", async (t) => {
   const { call, runArgs, cfg, connect } = await setup(t);
   process.env.DEVIN_API_KEY = "test-placeholder";

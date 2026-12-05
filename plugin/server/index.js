@@ -13460,6 +13460,23 @@ function textOf(content) {
   if (Array.isArray(content)) return content.map(textOf).join("");
   return content.type === "text" && typeof content.text === "string" ? content.text : "";
 }
+function eventPage(updates, after, limit) {
+  const events = updates.slice(after, after + limit).map((u, i) => {
+    const type = u.update?.sessionUpdate;
+    const title = u.update?.title;
+    const content = u.update?.content;
+    const text = Array.isArray(content) ? "" : textOf(content);
+    const summary = typeof title === "string" ? title : text;
+    return {
+      index: after + i + 1,
+      type: typeof type === "string" ? type.slice(0, 80) : "unknown",
+      timestamp: createdAtOf(u),
+      summary: summary.slice(0, 240),
+      truncated: summary.length > 240
+    };
+  });
+  return { events, next_after: after + events.length < updates.length ? after + events.length : null };
+}
 function summarizeTranscript(updates) {
   let last = null;
   let lastAt = null;
@@ -14127,7 +14144,7 @@ var AcpBackend = class {
   }
   async load(ref) {
     const { updates, result } = await this.withClient(ref.mode, (client) => client.loadSession(ref.id, ref.cwd), ref.model ?? null);
-    return { meta: result?._meta ? parseMeta(result._meta) : null, transcript: summarizeTranscript(updates) };
+    return { meta: result?._meta ? parseMeta(result._meta) : null, transcript: summarizeTranscript(updates), updates };
   }
   async cancel(ref) {
     const turn = this.turns.get(ref.id);
@@ -22491,24 +22508,59 @@ async function guard(fn) {
 function createServer(service, cfg) {
   const server = new McpServer({ name: "devin-subagent", version: VERSION });
   const id = external_exports.string().describe("Session id returned by devin_run (format devin-<hex>)");
+  const tags = external_exports.array(external_exports.string().min(1).max(80)).max(30).optional();
+  const runSchema = {
+    task: external_exports.string().describe("What Devin should do"),
+    mode: external_exports.enum(["cloud", "local"]).describe('"cloud" (devin acp --cloud) or "local" (in-process; local runs are sequential)'),
+    model: external_exports.string().optional().describe("Model for the new session; defaults to the session default"),
+    repo: external_exports.string().describe("Repository: owner/name, a git URL, or (local mode) a checkout path"),
+    branch: external_exports.string().describe(`Branch Devin works on and pushes to; must start with "${cfg.branch_prefix}"`),
+    schema: external_exports.union([external_exports.string(), external_exports.record(external_exports.unknown())]).optional().describe("Optional JSON Schema the last message must contain a matching JSON object for"),
+    acu_cap: external_exports.number().positive().optional().describe(`ACU cap (default ${cfg.acu_cap ?? "none"})`),
+    pre_command: external_exports.string().optional().describe('Command Devin runs first ("first run this"); the MCP does not set up the environment'),
+    base_branch: external_exports.string().min(1).optional().describe("Starting branch, resolved in the local checkout without fetching"),
+    title: external_exports.string().min(1).max(200).optional(),
+    tags
+  };
   server.registerTool(
     "devin_run",
     {
       title: "Start a Devin session",
       description: `Starts a Devin session on a task and returns at once with id, URL, model, branch and push permission. The branch must start with "${cfg.branch_prefix}". Rules are appended to the task: push only to that branch, once at the end; the first line of the last message is SORU: or BİTTİ:. Then call devin_wait (one long call, no polling loops).`,
-      inputSchema: {
-        task: external_exports.string().describe("What Devin should do"),
-        mode: external_exports.enum(["cloud", "local"]).describe('"cloud" (devin acp --cloud) or "local" (in-process; local runs are sequential)'),
-        model: external_exports.string().optional().describe("Model for the new session; defaults to the session default"),
-        repo: external_exports.string().describe("Repository: owner/name, a git URL, or (local mode) a checkout path"),
-        branch: external_exports.string().describe(`Branch Devin works on and pushes to; must start with "${cfg.branch_prefix}"`),
-        schema: external_exports.union([external_exports.string(), external_exports.record(external_exports.unknown())]).optional().describe("Optional JSON Schema the last message must contain a matching JSON object for"),
-        acu_cap: external_exports.number().positive().optional().describe(`ACU cap (default ${cfg.acu_cap ?? "none"})`),
-        pre_command: external_exports.string().optional().describe('Command Devin runs first ("first run this"); the MCP does not set up the environment')
-      },
+      inputSchema: runSchema,
       annotations: { destructiveHint: false, openWorldHint: true }
     },
     (args) => guard(async () => json(await service.run(args)))
+  );
+  server.registerTool(
+    "devin_run_batch",
+    {
+      title: "Start multiple Devin sessions",
+      description: "Returns one result per task in order. Local runs are queued with stable ids and start sequentially.",
+      inputSchema: { runs: external_exports.array(external_exports.object(runSchema)).min(1).max(30) },
+      annotations: { destructiveHint: false, openWorldHint: true }
+    },
+    (args) => guard(async () => json({ runs: await service.runBatch(args.runs) }))
+  );
+  server.registerTool(
+    "devin_wait_all",
+    {
+      title: "Wait for any of several Devin sessions",
+      description: "Returns one report per distinct id in first-occurrence order on a turn outcome or timeout. Never cancels sessions. Omit terminal ids from later calls; a reported question or idle does not wake the next call again.",
+      inputSchema: { ids: external_exports.array(id).min(1).max(30), seconds: external_exports.number().nonnegative().optional() },
+      annotations: { readOnlyHint: true, openWorldHint: true }
+    },
+    (args) => guard(async () => json({ sessions: await service.waitAll(args.ids, args.seconds) }))
+  );
+  server.registerTool(
+    "devin_events",
+    {
+      title: "Read Devin session events",
+      description: "Returns a bounded page of event summaries in replay order. Pass next_after to read the next page.",
+      inputSchema: { id, limit: external_exports.number().int().min(1).max(50).optional(), after: external_exports.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional() },
+      annotations: { readOnlyHint: true, openWorldHint: true }
+    },
+    (args) => guard(async () => json(await service.events(args.id, args.limit, args.after)))
   );
   server.registerTool(
     "devin_wait",
@@ -22546,7 +22598,7 @@ function createServer(service, cfg) {
     "devin_message",
     {
       title: "Message a Devin session",
-      description: "Sends a message to the session (e.g. the answer to a SORU:). The session keeps its own model. Then call devin_wait.",
+      description: "Sends a message to the session. An answer to a local question queues at the front if the lock is held. The session keeps its own model. Then call devin_wait.",
       inputSchema: { id, text: external_exports.string().describe("Message text") },
       annotations: { destructiveHint: false, openWorldHint: true }
     },
@@ -22556,7 +22608,7 @@ function createServer(service, cfg) {
     "devin_stop",
     {
       title: "Stop a Devin session",
-      description: "Cancels the session's current turn.",
+      description: "Stops an unstarted queued run or cancels the session's current turn.",
       inputSchema: { id },
       annotations: { destructiveHint: true, openWorldHint: true }
     },
@@ -22569,16 +22621,19 @@ function createServer(service, cfg) {
       description: "Lists recent sessions with a coarse status (use devin_status for the last message).",
       inputSchema: {
         mode: external_exports.enum(["cloud", "local"]).optional().describe('Default "cloud"'),
-        limit: external_exports.number().int().positive().max(200).optional().describe("Default 20")
+        limit: external_exports.number().int().positive().max(200).optional().describe("Default 20"),
+        title: external_exports.string().optional().describe("Case-insensitive title substring"),
+        tags: tags.describe("Match all given tags")
       },
       annotations: { readOnlyHint: true, openWorldHint: true }
     },
-    (args) => guard(async () => json(await service.list(args.mode, args.limit)))
+    (args) => guard(async () => json(await service.list(args.mode, args.limit, args)))
   );
   return server;
 }
 
 // src/service.ts
+import { randomUUID } from "node:crypto";
 import { mkdirSync as mkdirSync2, readFileSync as readFileSync3, renameSync, writeFileSync } from "node:fs";
 import { existsSync as existsSync2, statSync as statSync3 } from "node:fs";
 import { join as join2 } from "node:path";
@@ -22592,10 +22647,22 @@ function git(args, cwd) {
     execFile2(
       "git",
       ["-c", "protocol.ext.allow=never", ...args],
-      { cwd, timeout: 3e4, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" }, maxBuffer: 16 * 1024 * 1024 },
+      { cwd, timeout: 3e4, env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_NO_LAZY_FETCH: "1" }, maxBuffer: 16 * 1024 * 1024 },
       (err, stdout, stderr) => err ? reject(new Error((stderr || err.message).trim())) : resolve(stdout)
     );
   });
+}
+async function localBase(cwd, branch) {
+  const ref = `refs/heads/${branch}`;
+  try {
+    await git(["check-ref-format", ref], cwd);
+    return (await git(["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], cwd)).trim();
+  } catch {
+    throw new Error(`base_branch ${JSON.stringify(branch)} is not a local branch in ${cwd}; no fetch was attempted`);
+  }
+}
+async function createLocalBranch(cwd, branch, base) {
+  await git(["branch", "--", branch, base], cwd);
 }
 function isDir(path) {
   try {
@@ -22855,7 +22922,7 @@ ${input.preCommand.trim()}
   }
   parts.push(input.task.trim());
   const rules = [
-    `Repository: ${input.repo}. Work on the branch \`${input.branch}\` (create it if it does not exist).`,
+    input.base ? `Repository: ${input.repo}. Before editing, work on \`${input.branch}\` based on \`${input.base.branch}\` at commit \`${input.base.commit}\`. ${input.base.created ? "The branch has already been created; switch to it." : "Create the branch at that exact commit; if the base is unavailable or the work branch already exists, stop and report the error. Do not use another base."}` : `Repository: ${input.repo}. Work on the branch \`${input.branch}\` (create it if it does not exist).`,
     pushRule(input.branch),
     MARKER_RULE
   ];
@@ -22906,7 +22973,7 @@ var Service = class {
     this.runsPath = join2(cfg.state_dir, "runs.json");
     this.lockPath = join2(cfg.state_dir, "local.lock");
     this.readRuns();
-    backend.onTurnEnd((id) => this.releaseLock(id));
+    backend.onTurnEnd((id) => this.releaseLock(this.publicId(id)));
   }
   cfg;
   backend;
@@ -22917,14 +22984,126 @@ var Service = class {
   lockPath;
   runs = /* @__PURE__ */ new Map();
   locks = /* @__PURE__ */ new Map();
+  queue = [];
+  dispatched = /* @__PURE__ */ new Set();
+  draining;
+  retry;
+  closing = false;
   loadCache = /* @__PURE__ */ new Map();
   async close() {
+    this.closing = true;
+    clearTimeout(this.retry);
+    await this.draining;
+    for (const { rec } of this.queue.splice(0)) this.failStart(rec, "server closed before the run started");
     for (const id of [...this.locks.keys()]) this.releaseLock(id);
     await this.backend.close();
   }
-  async run(input) {
+  validate(input) {
     validateRunInput(input, this.cfg.branch_prefix);
     if (input.mode !== "cloud" && input.mode !== "local") throw new ValidationError('mode must be "cloud" or "local"');
+  }
+  async run(input) {
+    this.validate(input);
+    return this.start(input, await this.resolveBase(input));
+  }
+  async resolveBase(input) {
+    if (input.base_branch === void 0) return;
+    const repo = input.repo.trim();
+    if (!isDir2(repo)) {
+      const matches = await Promise.all([resolveRemote(this.cwd), resolveRemote(repo)]).then(([here, requested]) => here === requested, () => false);
+      if (!matches) throw new ValidationError("base_branch requires a local checkout of the requested repository; no fetch was attempted");
+    }
+    return localBase(isDir2(repo) ? repo : this.cwd, input.base_branch);
+  }
+  async runBatch(inputs) {
+    inputs.forEach((input) => this.validate(input));
+    const bases = await Promise.all(inputs.map((input) => this.resolveBase(input)));
+    return Promise.all(inputs.map(async (input, i) => {
+      const base = bases[i];
+      if (input.mode === "cloud") {
+        try {
+          return await this.start(input, base);
+        } catch (err) {
+          return { status: "error", error: String(err) };
+        }
+      }
+      const id = `devin-queued-${randomUUID()}`;
+      const rec = {
+        id,
+        mode: input.mode,
+        repo: input.repo.trim(),
+        branch: input.branch.trim(),
+        cwd: this.cwd,
+        remote: null,
+        before: null,
+        remoteError: "run has not started",
+        model: input.model ?? this.cfg.default_model,
+        url: null,
+        acuCap: input.acu_cap ?? this.cfg.acu_cap,
+        title: input.title,
+        tags: input.tags,
+        queued: true,
+        createdAt: (/* @__PURE__ */ new Date()).toISOString(),
+        stoppedByUs: false,
+        lastReported: "queued",
+        turns: 0,
+        resultPath: join2(this.cfg.state_dir, "results", id, "sonuc.md")
+      };
+      this.save(rec);
+      this.queue.push({ input, rec, base });
+      this.kickQueue();
+      return this.runResponse(rec, "queued");
+    }));
+  }
+  kickQueue() {
+    if (this.closing || this.draining || this.retry || this.locks.size || !this.queue.length) return;
+    this.draining = this.drainQueue().finally(() => {
+      this.draining = void 0;
+      this.kickQueue();
+    });
+  }
+  async drainQueue() {
+    while (!this.closing && !this.locks.size && this.queue.length) {
+      const entry = this.queue[0];
+      const { rec } = entry;
+      try {
+        if ("reply" in entry) {
+          const lock = await acquireLock(this.lockPath, rec.id);
+          if (!this.queue.includes(entry)) {
+            lock.release();
+          } else {
+            this.dispatched.add(rec.id);
+            this.locks.set(rec.id, lock);
+            await this.sendMessage(rec, entry.reply);
+          }
+        } else {
+          await this.start(entry.input, entry.base, rec);
+        }
+      } catch (err) {
+        if (err instanceof LockBusyError && this.queue.includes(entry) && !this.dispatched.has(rec.id)) {
+          if (!this.closing) this.retry = setTimeout(() => {
+            this.retry = void 0;
+            this.kickQueue();
+          }, 100);
+          return;
+        }
+        if (this.queue.includes(entry)) this.failStart(rec, String(err));
+      } finally {
+        this.dispatched.delete(rec.id);
+      }
+      this.removeQueued(entry);
+    }
+  }
+  removeQueued(entry) {
+    const index = this.queue.indexOf(entry);
+    if (index !== -1) this.queue.splice(index, 1);
+  }
+  failStart(rec, reason) {
+    rec.queued = false;
+    rec.startError = reason;
+    this.save(rec);
+  }
+  async start(input, base, queued) {
     const repo = input.repo.trim();
     const branch = input.branch.trim();
     const cwd = input.mode === "local" && isDir2(repo) ? repo : this.cwd;
@@ -22932,6 +23111,8 @@ var Service = class {
     let lock = null;
     if (input.mode === "local") lock = await acquireLock(this.lockPath, "a starting local run");
     try {
+      if (queued?.stoppedBeforeStart) return this.runResponse(queued, "stopped");
+      if (base && input.mode === "local") await createLocalBranch(cwd, branch, base);
       let remote = null;
       let before = null;
       let remoteError = null;
@@ -22941,14 +23122,20 @@ var Service = class {
       } catch (err) {
         remoteError = err.message;
       }
+      if (queued?.stoppedBeforeStart) return this.runResponse(queued, "stopped");
+      if (queued) this.dispatched.add(queued.id);
       const created = await this.backend.create({
         mode: input.mode,
         cwd,
         model: input.model ?? this.cfg.default_model,
         acuCap
       });
-      const rec = {
-        id: created.id,
+      const active = {
+        id: queued?.id ?? created.id,
+        backendId: queued ? created.id : void 0,
+        queued: Boolean(queued),
+        title: input.title,
+        tags: input.tags,
         mode: input.mode,
         repo,
         branch,
@@ -22965,8 +23152,9 @@ var Service = class {
         stoppedByUs: false,
         lastReported: "running",
         turns: 1,
-        resultPath: join2(this.cfg.state_dir, "results", created.id, "sonuc.md")
+        resultPath: queued?.resultPath ?? join2(this.cfg.state_dir, "results", created.id, "sonuc.md")
       };
+      const rec = queued ? Object.assign(queued, active) : active;
       if (lock) {
         this.locks.set(rec.id, lock);
         writeLockOwner(this.lockPath, rec.id);
@@ -22977,11 +23165,13 @@ var Service = class {
         repo,
         branch,
         schema: input.schema,
+        base: base ? { branch: input.base_branch, commit: base, created: input.mode === "local" } : void 0,
         preCommand: input.pre_command,
         extraRules: this.cfg.task_rules
       });
       const sentAt = this.now();
       await this.backend.prompt(this.ref(rec), text);
+      rec.queued = false;
       rec.lastPromptAt = sentAt;
       this.save(rec);
       if (!rec.url || rec.maxAcuLimit == null) {
@@ -22994,24 +23184,33 @@ var Service = class {
         }
       }
       lock = null;
-      return {
-        id: rec.id,
-        url: rec.url,
-        mode: rec.mode,
-        model: rec.model,
-        ...created.modelNote ? { model_note: created.modelNote } : {},
-        branch,
-        push_permission: pushRule(branch),
-        acu_cap: acuCap,
-        max_acu_limit: rec.maxAcuLimit ?? null,
-        acu_cap_note: acuNote(acuCap, rec.maxAcuLimit ?? null),
-        status: "running",
-        result_path: rec.resultPath,
-        ...this.remoteCheck(rec.before !== null, rec.remoteError)
-      };
+      return this.runResponse(rec, "running", created.modelNote);
     } finally {
-      lock?.release();
+      if (lock) {
+        const owner = [...this.locks.entries()].find(([, held]) => held === lock)?.[0];
+        if (owner) this.releaseLock(owner);
+        else lock.release();
+      }
     }
+  }
+  runResponse(rec, status, modelNote) {
+    const branch = rec.branch;
+    const acuCap = rec.acuCap;
+    return {
+      id: rec.id,
+      url: rec.url,
+      mode: rec.mode,
+      model: rec.model,
+      ...modelNote ? { model_note: modelNote } : {},
+      branch,
+      push_permission: pushRule(branch),
+      acu_cap: acuCap,
+      max_acu_limit: rec.maxAcuLimit ?? null,
+      acu_cap_note: acuNote(acuCap, rec.maxAcuLimit ?? null),
+      status,
+      result_path: rec.resultPath,
+      ...this.remoteCheck(rec.before !== null, rec.remoteError)
+    };
   }
   async wait(id, seconds, onTick) {
     const rec = this.get(id);
@@ -23041,6 +23240,49 @@ var Service = class {
     const timedOut = report2.status === baseline && !FINAL.has(report2.status);
     return { ...report2, timed_out: timedOut, waited_seconds: Math.round((Date.now() - started) / 100) / 10 };
   }
+  async waitAll(ids, seconds) {
+    const records = [...new Set(ids)].map((id) => this.get(id));
+    const baseline = records.map((rec) => rec.lastReported);
+    const started = Date.now();
+    const deadline = started + 1e3 * Math.max(0, Math.min(seconds ?? this.cfg.wait_default_seconds, this.cfg.wait_max_seconds));
+    const poll = this.cfg.poll_interval_seconds * 1e3;
+    const snaps = records.map((rec) => ({ status: rec.queued ? "queued" : "running", meta: null }));
+    const isReady = (status, i) => FINAL.has(status) || TURN_OVER.has(status) && status !== baseline[i];
+    let delay = RELOAD_BACKOFF_MS;
+    for (let first = true; first || Date.now() < deadline; first = false) {
+      let wake;
+      const outcome = new Promise((resolve) => {
+        wake = resolve;
+      });
+      const observed = Promise.all(records.map(async (rec, i) => {
+        const snap = await this.snapshotOrError(rec, false);
+        snaps[i] = snap;
+        if (isReady(snap.status, i)) wake();
+      }));
+      let timer;
+      const remaining = deadline - Date.now();
+      const expired = remaining > 0 ? new Promise((resolve) => {
+        timer = setTimeout(resolve, remaining);
+      }) : observed;
+      try {
+        await Promise.race([observed, outcome, expired]);
+      } finally {
+        clearTimeout(timer);
+      }
+      if (snaps.some(({ status }, i) => isReady(status, i)) || Date.now() >= deadline || !records.length) break;
+      const reload = snaps.some((snap) => snap.reload);
+      await sleep2(Math.max(0, Math.min(reload ? delay : poll, poll, deadline - Date.now())));
+      delay = reload ? Math.min(delay * 2, Math.max(poll, RELOAD_BACKOFF_MS)) : RELOAD_BACKOFF_MS;
+    }
+    const timedOut = !snaps.some(({ status }, i) => isReady(status, i));
+    const reports = await Promise.all(records.map((rec, i) => this.finish(rec, snaps[i])));
+    return reports.map((report2, i) => {
+      const rec = records[i];
+      rec.lastReported = report2.status;
+      this.save(rec);
+      return { ...report2, timed_out: timedOut, waited_seconds: Math.round((Date.now() - started) / 100) / 10 };
+    });
+  }
   /** Read-only: replays the history to read the last message; never sends anything to the session. */
   async status(id) {
     const rec = this.get(id);
@@ -23049,10 +23291,26 @@ var Service = class {
   async message(id, text) {
     if (!text || !text.trim()) throw new ValidationError("text is required");
     const rec = this.get(id);
+    if (rec.queued || rec.startError || rec.stoppedBeforeStart) throw new ValidationError("session is not ready for a message");
     if (rec.mode === "local" && !this.locks.has(rec.id)) {
-      const lock = await acquireLock(this.lockPath, rec.id);
-      this.locks.set(rec.id, lock);
+      try {
+        const lock = await acquireLock(this.lockPath, rec.id);
+        this.locks.set(rec.id, lock);
+      } catch (err) {
+        if (!(err instanceof LockBusyError) || rec.lastReported !== "question" && (await this.snapshotOrError(rec, false)).status !== "question") throw err;
+        if (rec.queued) throw new ValidationError("an answer is already queued");
+        rec.queued = true;
+        rec.lastReported = "queued";
+        this.save(rec);
+        this.queue.unshift({ rec, reply: text });
+        this.kickQueue();
+        return { id: rec.id, status: "queued", model: rec.model, sent: false };
+      }
     }
+    await this.sendMessage(rec, text);
+    return { id: rec.id, status: "running", model: rec.model, sent: true };
+  }
+  async sendMessage(rec, text) {
     const sentAt = this.now();
     try {
       await this.backend.prompt(this.ref(rec), buildFollowUp(text, rec.branch));
@@ -23061,26 +23319,45 @@ var Service = class {
       throw err;
     }
     rec.stoppedByUs = false;
+    rec.queued = false;
     rec.lastReported = "running";
     rec.turns++;
     rec.lastPromptAt = sentAt;
     this.loadCache.delete(rec.id);
     this.save(rec);
-    return { id: rec.id, status: "running", model: rec.model, sent: true };
   }
   async stop(id) {
     const rec = this.get(id);
+    if (rec.stoppedBeforeStart) return { id: rec.id, status: "stopped", cancel_confirmed: null };
+    if (rec.queued && !this.dispatched.has(rec.id)) {
+      const entry = this.queue.find((item) => item.rec === rec);
+      if (entry) this.removeQueued(entry);
+      rec.queued = false;
+      rec.stoppedByUs = true;
+      rec.stoppedBeforeStart = entry ? "input" in entry : !rec.backendId;
+      rec.lastReported = "stopped";
+      this.save(rec);
+      return { id: rec.id, status: "stopped", cancel_confirmed: null };
+    }
+    if (rec.queued || rec.startError) throw new ValidationError("session is not ready to stop");
     const confirmed = await this.backend.cancel(this.ref(rec));
     rec.stoppedByUs = true;
     this.releaseLock(rec.id);
     this.save(rec);
     return { id: rec.id, status: "stopped", cancel_confirmed: confirmed };
   }
-  async list(mode = "cloud", limit = 20) {
+  async events(id, limit = 20, after = 0) {
+    const rec = this.get(id);
+    if (rec.queued || rec.startError || rec.stoppedBeforeStart) return { id: rec.id, ...eventPage([], after, limit) };
+    const loaded = await this.backend.load(this.ref(rec));
+    return { id: rec.id, ...eventPage(loaded.updates ?? [], after, limit) };
+  }
+  async list(mode = "cloud", limit = 20, filters = {}) {
     this.readRuns();
-    const sessions = await this.backend.list(mode, limit);
-    return sessions.map((s) => {
-      const rec = this.runs.get(s.id);
+    const sessions = await this.backend.list(mode, filters.title || filters.tags?.length ? 200 : limit);
+    const listed = sessions.map((s) => {
+      const id = this.publicId(s.id);
+      const rec = this.runs.get(id);
       const c = classify({
         meta: s.meta,
         inFlight: false,
@@ -23088,19 +23365,42 @@ var Service = class {
         turnEnded: false
       });
       return {
-        id: s.id,
-        status: c.status === "needs_transcript" ? "turn_finished" : c.status,
+        id,
+        status: rec?.queued ? "queued" : c.status === "needs_transcript" ? "turn_finished" : c.status,
         session_status: s.meta.statusEnum,
-        title: s.title,
+        title: rec?.title ?? s.title,
+        tags: rec?.tags ?? [],
         url: s.meta.url,
         updated_at: s.meta.updatedAt,
         tracked: Boolean(rec),
         ...rec ? { branch: rec.branch, mode: rec.mode } : {}
       };
     });
+    const listedIds = new Set(listed.map((s) => s.id));
+    for (const rec of this.runs.values()) {
+      if (rec.mode !== mode || listedIds.has(rec.id) || !rec.queued && !rec.startError && !rec.stoppedBeforeStart) continue;
+      listed.unshift({
+        id: rec.id,
+        status: rec.queued ? "queued" : rec.stoppedBeforeStart ? "stopped" : "error",
+        session_status: null,
+        title: rec.title ?? null,
+        tags: rec.tags ?? [],
+        url: rec.url,
+        updated_at: rec.createdAt,
+        tracked: true,
+        branch: rec.branch,
+        mode: rec.mode
+      });
+    }
+    return listed.filter(
+      (s) => (!filters.title || s.title?.toLowerCase().includes(filters.title.toLowerCase())) && (!filters.tags || filters.tags.every((tag) => s.tags.includes(tag)))
+    ).slice(0, limit);
+  }
+  publicId(backendId) {
+    return [...this.runs.values()].find((rec) => rec.backendId === backendId)?.id ?? backendId;
   }
   ref(rec) {
-    return { id: rec.id, mode: rec.mode, cwd: rec.cwd, model: rec.spawnModel ?? null };
+    return { id: rec.backendId ?? rec.id, mode: rec.mode, cwd: rec.cwd, model: rec.spawnModel ?? null };
   }
   get(id) {
     const key = (id ?? "").trim();
@@ -23134,6 +23434,9 @@ var Service = class {
     return rec;
   }
   async snapshotOrError(rec, forceLoad) {
+    if (rec.stoppedBeforeStart) return { status: "stopped", meta: null, unreachable: true };
+    if (rec.queued) return { status: "queued", meta: null, unreachable: true };
+    if (rec.startError) return { status: "error", reason: rec.startError, meta: null, unreachable: true };
     try {
       return await this.snapshot(rec, forceLoad);
     } catch (err) {
@@ -23173,7 +23476,7 @@ var Service = class {
     const reload = "reload" in c && c.reload === true;
     if (reload) this.reloadPending.add(rec.id);
     else this.reloadPending.delete(rec.id);
-    if (obs.turn.inFlight && TURN_OVER.has(c.status) && listSaysTurnOver(obs.meta)) this.backend.abandonTurn(rec.id);
+    if (obs.turn.inFlight && TURN_OVER.has(c.status) && listSaysTurnOver(obs.meta)) this.backend.abandonTurn(ref.id);
     return { status: c.status, reason: "reason" in c ? c.reason : void 0, meta, transcript, ...reload ? { reload } : {} };
   }
   /** session/load replays the whole history, so it is only repeated when the listing changed. */
@@ -23210,7 +23513,7 @@ var Service = class {
       }
     }
     if (snap.meta?.maxAcuLimit != null && snap.meta.maxAcuLimit !== rec.maxAcuLimit) rec.maxAcuLimit = snap.meta.maxAcuLimit;
-    if (snap.status !== "running") this.releaseLock(rec.id);
+    if (snap.status !== "running" && snap.status !== "queued") this.releaseLock(rec.id);
     if (snap.meta?.url && !rec.url) rec.url = snap.meta.url;
     let after = null;
     let remoteError = rec.remoteError;
@@ -23286,6 +23589,7 @@ var Service = class {
     if (!lock) return;
     this.locks.delete(id);
     lock.release();
+    this.kickQueue();
   }
   readRuns() {
     try {

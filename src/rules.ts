@@ -27,6 +27,7 @@ export interface TaskInput {
   task: string;
   repo: string;
   branch: string;
+  base?: { branch: string; commit: string; created: boolean };
   schema?: unknown;
   preCommand?: string;
   extraRules?: string[];
@@ -45,7 +46,9 @@ export function buildTask(input: TaskInput): string {
   }
   parts.push(input.task.trim());
   const rules = [
-    `Repository: ${input.repo}. Work on the branch \`${input.branch}\` (create it if it does not exist).`,
+    input.base
+      ? `Repository: ${input.repo}. Before editing, work on \`${input.branch}\` based on \`${input.base.branch}\` at commit \`${input.base.commit}\`. ${input.base.created ? "The branch has already been created; switch to it." : "Create the branch at that exact commit; if the base is unavailable or the work branch already exists, stop and report the error. Do not use another base."}`
+      : `Repository: ${input.repo}. Work on the branch \`${input.branch}\` (create it if it does not exist).`,
     pushRule(input.branch),
     MARKER_RULE,
   ];
